@@ -1,6 +1,13 @@
 (() => {
   'use strict';
   const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const normGroup = value => String(value ?? '').trim().normalize('NFD').replace(/[\u0300-\u036f]/g, '').replace(/đ/gi, 'd').toLowerCase().replace(/\s+/g, ' ');
+  const sameGroup = (a, b) => {
+    const na = normGroup(a), nb = normGroup(b);
+    return na !== '' && na === nb;
+  };
+  let cachedKey = '', cachedRows = null, inflightList = null, inflightKey = '', pendingNotice = '';
+  const sessionKey = () => `${window.cloudUser?.uid || 'gvcn'}:${window.cloudAppId || ''}:${window.cloudClassId || ''}`;
   window.loadDeputyPermissions = async function() {
     const host = document.getElementById('deputy-permissions');
     if (!host || window.cloudMembership?.role !== 'gvcn') return;
@@ -21,13 +28,17 @@
       }
     }
     function groupStudent(group) {
-      const members = rows.filter(s => s.group === group);
+      const members = rows.filter(s => sameGroup(s.group, group));
       return members.find(s => s.deputyAccess === 'active') || members.find(s => s.deputyAccess === 'blocked');
     }
     function render() {
-      const groups = [...new Set(['Tổ 1','Tổ 2','Tổ 3','Tổ 4',...rows.map(s => s.group).filter(Boolean)])];
+      const groups = [];
+      for (const raw of ['Tổ 1','Tổ 2','Tổ 3','Tổ 4',...rows.map(s => s.group).filter(Boolean)]) {
+        const trimmed = String(raw).trim();
+        if (trimmed && !groups.some(g => sameGroup(g, trimmed))) groups.push(trimmed);
+      }
       host.innerHTML = `<div class="flex flex-wrap items-center gap-3"><p data-deputy-message role="status" aria-live="polite" class="text-sm empty:hidden"></p><button type="button" data-deputy-refresh data-deputy-retry hidden class="px-4 py-3 border rounded-xl font-bold text-indigo-700">Thử lại</button></div>${groups.map(group => {
-        const members = rows.filter(s => s.group === group), selected = groupStudent(group);
+        const members = rows.filter(s => sameGroup(s.group, group)), selected = groupStudent(group);
         const enabled = selected?.deputyAccess === 'active';
         return `<article data-deputy-row="${esc(group)}" class="permission-role-card ${selected && !enabled ? 'is-disabled' : ''} p-5 rounded-2xl border border-slate-200 bg-white flex flex-col md:flex-row items-start md:items-center justify-between gap-4 transition-all">
           <div class="permission-role-info flex items-center gap-4 flex-1 min-w-0">
@@ -47,14 +58,42 @@
         </article>`;
       }).join('')}<div class="flex flex-wrap gap-3 justify-end text-xs"><button type="button" data-deputy-refresh class="text-slate-500 underline">Cập nhật danh sách</button><button type="button" onclick="openDeputyWorkspace()" class="text-indigo-700 underline font-bold">Duyệt đề xuất điểm</button></div>`;
     }
-    async function refresh() {
-      message('Đang tải danh sách phân quyền…');
-      const result = await api({action:'list'});
-      if (!host.isConnected) return;
-      if (result.features?.compactDeputyAssignment !== true) throw new Error('Máy chủ chưa có bản phân quyền Tổ phó mới. Hãy triển khai đầy đủ mã nguồn và Functions.');
-      rows = result.students || [];
+    host._applyDeputyRows = nextRows => {
+      rows = nextRows;
       loaded = true;
       render();
+      if (pendingNotice && !(inflightList && inflightKey === sessionKey())) {
+        message(pendingNotice);
+        pendingNotice = '';
+      }
+    };
+    async function fetchList(force = false) {
+      const key = sessionKey();
+      if (!force && inflightList && inflightKey === key) return inflightList;
+      const request = (async () => {
+        const result = await api({action:'list'});
+        if (result.features?.compactDeputyAssignment !== true) throw new Error('Máy chủ chưa có bản phân quyền Tổ phó mới. Hãy triển khai đầy đủ mã nguồn và Functions.');
+        const nextRows = result.students || [];
+        cachedKey = key;
+        cachedRows = nextRows;
+        return nextRows;
+      })();
+      inflightKey = key;
+      inflightList = request;
+      try { return await request; }
+      finally {
+        if (inflightList === request) { inflightList = null; inflightKey = ''; }
+      }
+    }
+    async function refresh(force = false) {
+      message('Đang tải danh sách phân quyền…');
+      const nextRows = await fetchList(force);
+      if (!host.isConnected) {
+        const currentHost = document.getElementById('deputy-permissions');
+        if (currentHost && currentHost !== host) currentHost._applyDeputyRows?.(nextRows);
+        return;
+      }
+      host._applyDeputyRows(nextRows);
     }
     async function run(action) {
       if (busy) return;
@@ -75,9 +114,15 @@
       return confirm(`Phân công ${student.name} làm Tổ phó ${student.group}? Tài khoản Tổ phó trước trong cùng tổ và quyền cán bộ toàn lớp của học sinh này sẽ bị khóa.`);
     }
     async function afterSave(text) {
+      pendingNotice = text;
       closeDialog();
-      try { await refresh(); message(text); }
-      catch (error) { message(`Đã lưu nhưng chưa tải lại được danh sách: ${error.message}`, true); }
+      try {
+        await refresh(true);
+        if (host.isConnected) { message(text); pendingNotice = ''; }
+      } catch (error) {
+        pendingNotice = '';
+        message(`Đã lưu nhưng chưa tải lại được danh sách: ${error.message}`, true);
+      }
     }
     function openSettings(student) {
       if (busy || !host.isConnected) return;
@@ -97,12 +142,12 @@
       document.body.appendChild(dialog);
       dialog.showModal();
       if (typeof MutationObserver === 'function') {
-        dialogObserver = new MutationObserver(() => { if (!host.isConnected) closeDialog(); });
+        dialogObserver = new MutationObserver(() => { if (!host.isConnected && !document.getElementById('deputy-permissions')) closeDialog(); });
         dialogObserver.observe(document.body, {childList:true,subtree:true});
       }
       dialog.querySelector('input').focus();
-      dialog.querySelector('[data-deputy-close]').onclick = () => { if (!busy) { closeDialog(); render(); } };
-      dialog.addEventListener('cancel', event => { event.preventDefault(); if (!busy) { closeDialog(); render(); } });
+      dialog.querySelector('[data-deputy-close]').onclick = () => { if (!busy) { closeDialog(); if (host.isConnected) render(); } };
+      dialog.addEventListener('cancel', event => { event.preventDefault(); if (!busy) { closeDialog(); if (host.isConnected) render(); } });
       dialog.querySelector('form').onsubmit = event => {
         event.preventDefault();
         const values = new FormData(event.target), password = values.get('password');
@@ -118,7 +163,7 @@
       const select = event.target.closest('[data-deputy-select]');
       if (!select || busy) return;
       const row = select.closest('[data-deputy-row]');
-      const student = rows.find(s => s.id === select.value && s.group === row.dataset.deputyRow);
+      const student = rows.find(s => s.id === select.value && sameGroup(s.group, row.dataset.deputyRow));
       if (!student) return;
       if (student.deputyAccess === 'missing') return openSettings(student);
       if (!confirmAssignment(student)) { render(); return; }
@@ -132,10 +177,10 @@
     host.onclick = event => {
       const button = event.target.closest('button');
       if (!button || busy) return;
-      if (button.hasAttribute('data-deputy-refresh')) return run(refresh);
+      if (button.hasAttribute('data-deputy-refresh')) return run(() => refresh(true));
       const row = button.closest('[data-deputy-row]');
       if (!row) return;
-      const student = rows.find(s => s.id === row.querySelector('select').value && s.group === row.dataset.deputyRow);
+      const student = rows.find(s => s.id === row.querySelector('select').value && sameGroup(s.group, row.dataset.deputyRow));
       if (!student) return message('Hãy chọn học sinh trong ô bên cạnh trước.',true);
       if (button.hasAttribute('data-deputy-settings')) return openSettings(student);
       if (!button.hasAttribute('data-deputy-toggle')) return;
@@ -146,8 +191,14 @@
         await afterSave('Đã cập nhật trạng thái Tổ phó.');
       });
     };
+    const currentKey = sessionKey();
+    if (cachedRows && cachedKey === currentKey) {
+      host._applyDeputyRows(cachedRows);
+      if (inflightList && inflightKey === currentKey) await run(() => refresh(false));
+      return;
+    }
     // Mount all four cards in the common permissions list before the API responds.
     render();
-    await run(refresh);
+    await run(() => refresh(false));
   };
 })();

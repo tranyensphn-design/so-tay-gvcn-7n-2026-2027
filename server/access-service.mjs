@@ -20,13 +20,24 @@ export function createAccessService({ db, auth, secret, appId, classId, clock = 
       permissionRevision:Number(account.permissionRevision)||0,
       ...(account.kind === 'to_pho' ? { groupId: account.groupId } : {}) };
   }
+  function canonicalAssignments(list) {
+    if (!Array.isArray(list)) return [];
+    return list
+      .filter(a => a && typeof a === 'object')
+      .map(a => ({ active: a.active === true, groupId: String(a.groupId || ''), role: String(a.role || ''), studentId: String(a.studentId || '') }))
+      .sort((a, b) => a.studentId.localeCompare(b.studentId) || a.groupId.localeCompare(b.groupId) || a.role.localeCompare(b.role));
+  }
+  function sameAssignments(a, b) {
+    return JSON.stringify(canonicalAssignments(a)) === JSON.stringify(canonicalAssignments(b));
+  }
   function assignmentSnapshot(state, entries) {
     return entries.filter(a=>a.kind==='to_pho' && a.active===true && (state.students||[]).some(s=>String(s.id)===a.studentId && String(s.group)===a.groupId))
-      .map(a=>({studentId:a.studentId,groupId:a.groupId,role:'to_pho',active:true}));
+      .map(a=>({studentId:a.studentId,groupId:a.groupId,role:'to_pho',active:true}))
+      .sort((a, b) => String(a.studentId).localeCompare(String(b.studentId)) || String(a.groupId).localeCompare(String(b.groupId)));
   }
   function saveAssignments(tx,state,snapshot,entries,actorUid) {
     const next=assignmentSnapshot(state,entries);
-    if(JSON.stringify(state.deputyAssignments)!==JSON.stringify(next)) {
+    if(!sameAssignments(state.deputyAssignments,next)) {
       state.deputyAssignments=next;
       tx.update(stateRef,{state,scoreRevision:(Number(snapshot.data().scoreRevision)||0)+1,updatedAt:stamp(),updatedBy:actorUid});
       tx.set(classes.collection('permissionSignals').doc('current'),{revision:(Number(snapshot.data().scoreRevision)||0)+1,updatedAt:stamp()});
@@ -82,23 +93,28 @@ export function createAccessService({ db, auth, secret, appId, classId, clock = 
     return { token };
   }
   async function list(actorUid) {
-    // Reconcile legacy assignments during the normal teacher account-list load.
-    await db.runTransaction(async tx=>{
-      const [snapshot,saved]=await Promise.all([tx.get(stateRef),tx.get(accounts.where('classId','==',classId))]);
-      const state=snapshot.data()?.state;
-      if(state) saveAssignments(tx,state,snapshot,saved.docs.map(d=>d.data()),actorUid);
-    });
-    const [stateSnap, saved] = await Promise.all([stateRef.get(), accounts.where('classId', '==', classId).get()]);
+    let [stateSnap, saved] = await Promise.all([stateRef.get(), accounts.where('classId', '==', classId).get()]);
+    const initialState = stateSnap.data()?.state;
+    // Reconcile legacy assignments only when actually out of sync, avoiding redundant write transactions on every load.
+    if (initialState && !sameAssignments(initialState.deputyAssignments, assignmentSnapshot(initialState, saved.docs.map(d => d.data())))) {
+      await db.runTransaction(async tx => {
+        const [snapshot, txSaved] = await Promise.all([tx.get(stateRef), tx.get(accounts.where('classId', '==', classId))]);
+        const txState = snapshot.data()?.state;
+        if (txState) saveAssignments(tx, txState, snapshot, txSaved.docs.map(d => d.data()), actorUid);
+      });
+      [stateSnap, saved] = await Promise.all([stateRef.get(), accounts.where('classId', '==', classId).get()]);
+    }
     const state = stateSnap.data()?.state || {};
     const entries = new Map(saved.docs.map(doc => [doc.id, doc.data()]));
     return { features: { compactDeputyAssignment: true, deputyAssignments: true, customOfficerPasswords: true, teacherPasswordAction: 'set-officer-password' }, students: (state.students || []).map(s => {
       const portal = entries.get(uidFor('phhs', s.id)), officer = entries.get(uidFor('bcs', s.id)), deputy = entries.get(uidFor('to_pho', s.id));
-      const isDeputy = deputy && deputy.groupId === String(s.group) && (!officer?.active || deputy.active);
+      const deputyForGroup = deputy && deputy.groupId === String(s.group) ? deputy : null;
+      const isDeputy = Boolean(deputyForGroup) && (!officer?.active || deputyForGroup.active);
       return { officerKind: isDeputy ? 'to_pho' : 'bcs', id: String(s.id), name: s.name || '', code: String(s.code ?? ''),
-        group: String(s.group || ''), deputyAccess: deputy ? (deputy.active ? 'active' : 'blocked') : 'missing',
+        group: String(s.group || ''), deputyAccess: deputyForGroup ? (deputyForGroup.active ? 'active' : 'blocked') : 'missing',
         portal: portal ? (portal.active ? 'active' : 'blocked') : 'missing',
         officer: isDeputy ? `Tổ phó ${s.group}` : officerFor(state, s.id)?.title || '',
-        officerAccess: isDeputy ? (deputy.active ? 'active' : 'blocked') : officer ? (officer.active ? 'active' : 'blocked') : 'missing' };
+        officerAccess: isDeputy ? (deputyForGroup.active ? 'active' : 'blocked') : officer ? (officer.active ? 'active' : 'blocked') : 'missing' };
     }) };
   }
   async function sync(actorUid) {
@@ -208,12 +224,13 @@ export function createAccessService({ db, auth, secret, appId, classId, clock = 
       const groupId = String(student.group || '');
       if (kind === 'to_pho' && !groupId && !revokingOfficer) throw new AccessError(409, 'Hãy phân tổ học sinh trước khi cấp quyền Tổ phó.');
       // A deputy cannot retain a second full-class BCS credential.
-      const counterpart = kind === 'to_pho' ? await tx.get(accounts.doc(uidFor('bcs', studentId)))
-        : kind === 'bcs' ? await tx.get(accounts.doc(uidFor('to_pho', studentId))) : null;
-      const memberships = kind === 'to_pho' ? await tx.get(members) : null;
       const replacingDeputy = kind === 'to_pho' && input.replaceGroupDeputy === true && !revokingOfficer;
       if (replacingDeputy && input.expectedGroup !== groupId) throw new AccessError(409, 'Tổ của học sinh đã thay đổi. Hãy tải lại danh sách trước khi phân công.');
-      const groupAccounts = kind === 'to_pho' ? await tx.get(accounts.where('classId', '==', classId)) : null;
+      const [counterpart, memberships, groupAccounts] = kind === 'to_pho'
+        ? await Promise.all([tx.get(accounts.doc(uidFor('bcs', studentId))), tx.get(members), tx.get(accounts.where('classId', '==', classId))])
+        : kind === 'bcs'
+          ? [await tx.get(accounts.doc(uidFor('to_pho', studentId))), null, null]
+          : [null, null, null];
       const updatedAccounts = new Map((groupAccounts?.docs || []).map(d=>[d.id,d.data()]));
       if (kind === 'bcs' && counterpart?.data()?.active && !revokingOfficer) throw new AccessError(409, 'Hãy thu hồi quyền Tổ phó trước khi cấp quyền cán bộ toàn lớp.');
       if (action === 'toggle' && !previous) throw new AccessError(409, 'Tài khoản chưa được cấp quyền.');

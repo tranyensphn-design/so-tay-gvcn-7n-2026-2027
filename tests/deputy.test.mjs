@@ -385,3 +385,43 @@ test('transaction callback retry does not apply the same award twice',async()=>{
  f.db.runTransaction=async fn=>{callbacks++;await fn({get:async ref=>f.db.snap(ref),set:()=>{},update:()=>{},delete:()=>{}});return transaction(tx=>{callbacks++;return fn(tx);});};
  await f.service('deputy',propose);assert.equal(callbacks,2);assert.equal(f.state().students[1].points,7);assert.equal(f.state().students[1].history.length,1);
 });
+test('list performs zero writes when deputyAssignments matches in Firestore-sorted key order or different array order',async()=>{
+ const f=fixture();
+ await f.access.mutate('teacher',{action:'password',kind:'to_pho',studentId:'1',password:'deputy-one-pass'});
+ await f.access.mutate('teacher',{action:'password',kind:'to_pho',studentId:'3',password:'deputy-three-pass'});
+ f.state().deputyAssignments=[
+   {active:true,groupId:'Tổ 2',role:'to_pho',studentId:'3'},
+   {active:true,groupId:'Tổ 1',role:'to_pho',studentId:'1'},
+ ];
+ const revBefore=f.db.rows.get(STATE).scoreRevision;
+ let txCount=0;
+ const origTx=f.db.runTransaction.bind(f.db);
+ f.db.runTransaction=fn=>{txCount++;return origTx(fn);};
+ const res=await f.access.list('teacher');
+ assert.equal(txCount,0);
+ assert.equal(f.db.rows.get(STATE).scoreRevision,revBefore);
+ assert.equal(res.students.find(s=>s.id==='1').deputyAccess,'active');
+ assert.equal(res.students.find(s=>s.id==='3').deputyAccess,'active');
+});
+test('list reconciles stale deputyAssignments once and skips writes on subsequent loads',async()=>{
+ const f=fixture();
+ await f.access.mutate('teacher',{action:'password',kind:'to_pho',studentId:'1',password:'deputy-one-pass'});
+ f.state().deputyAssignments=[];
+ const revBefore=f.db.rows.get(STATE).scoreRevision||0;
+ await f.access.list('teacher');
+ assert.equal(f.db.rows.get(STATE).scoreRevision,revBefore+1);
+ assert.deepEqual(f.state().deputyAssignments,[{studentId:'1',groupId:'Tổ 1',role:'to_pho',active:true}]);
+ f.db.runTransaction=()=>{throw new Error('unexpected write transaction');};
+ const second=await f.access.list('teacher');
+ assert.equal(second.students.find(s=>s.id==='1').deputyAccess,'active');
+});
+test('list reports deputyAccess as missing when a student moved to a different group',async()=>{
+ const f=fixture();
+ await f.access.mutate('teacher',{action:'password',kind:'to_pho',studentId:'1',password:'deputy-one-pass'});
+ f.state().students[0].group='Tổ 2';
+ const res=await f.access.list('teacher');
+ const moved=res.students.find(s=>s.id==='1');
+ assert.equal(moved.group,'Tổ 2');
+ assert.equal(moved.deputyAccess,'missing');
+ assert.equal(moved.officerKind,'bcs');
+});

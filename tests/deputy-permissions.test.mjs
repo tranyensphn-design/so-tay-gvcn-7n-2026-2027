@@ -96,3 +96,56 @@ test('four inline cards appear while the API is pending, with no portal navigati
   resolve({features:{compactDeputyAssignment:true},students:f.rows});await pending;
   assert.match(f.host.innerHTML,/Đang Bật/);
 });
+test('remounting during pending list deduplicates request and populates the new host',async()=>{
+  const msg1={textContent:'',style:{}},msg2={textContent:'',style:{}};
+  const host1={innerHTML:'',isConnected:true,querySelector:()=>msg1,querySelectorAll:()=>[]};
+  const host2={innerHTML:'',isConnected:true,querySelector:()=>msg2,querySelectorAll:()=>[]};
+  let currentHost=host1,calls=0,resolve;
+  const rows=[{id:'1',name:'Học sinh Một',group:'Tổ 1',deputyAccess:'active'}];
+  const document={getElementById:id=>id==='deputy-permissions'?currentHost:null,body:{appendChild(){}},createElement:()=>({})};
+  const context={window:{cloudUser:{uid:'teacher'},cloudAppId:'app',cloudClassId:'7n',cloudMembership:{role:'gvcn'},cloudServices:{
+    accessAdmin:()=>{calls++;return new Promise(r=>{resolve=r;});}
+  }},document,confirm:()=>true};
+  vm.createContext(context);vm.runInContext(source,context);
+  const p1=context.window.loadDeputyPermissions();
+  host1.isConnected=false;currentHost=host2;
+  const p2=context.window.loadDeputyPermissions();
+  assert.equal(calls,1);
+  resolve({features:{compactDeputyAssignment:true},students:structuredClone(rows)});
+  await Promise.all([p1,p2]);
+  assert.match(host2.innerHTML,/Đang Bật/);
+  assert(!host2.innerHTML.includes('Chưa tải'));
+});
+test('remounting after load renders cached rows immediately without resetting to Chưa tải',async()=>{
+  const msg1={textContent:'',style:{}},msg2={textContent:'',style:{}};
+  const host1={innerHTML:'',isConnected:true,querySelector:()=>msg1,querySelectorAll:()=>[]};
+  const host2={innerHTML:'',isConnected:true,querySelector:()=>msg2,querySelectorAll:()=>[]};
+  let currentHost=host1,calls=0;
+  const rows=[{id:'1',name:'Học sinh Một',group:'Tổ 1',deputyAccess:'active'}];
+  const document={getElementById:id=>id==='deputy-permissions'?currentHost:null,body:{appendChild(){}},createElement:()=>({})};
+  const context={window:{cloudUser:{uid:'teacher'},cloudAppId:'app',cloudClassId:'7n',cloudMembership:{role:'gvcn'},cloudServices:{
+    accessAdmin:async()=>{calls++;return {features:{compactDeputyAssignment:true},students:structuredClone(rows)};}
+  }},document,confirm:()=>true};
+  vm.createContext(context);vm.runInContext(source,context);
+  await context.window.loadDeputyPermissions();
+  assert.equal(calls,1);
+  host1.isConnected=false;currentHost=host2;
+  await context.window.loadDeputyPermissions();
+  assert.equal(calls,1);
+  assert.match(host2.innerHTML,/Đang Bật/);
+  assert(!host2.innerHTML.includes('Chưa tải'));
+});
+test('tolerant group matching handles whitespace/case differences and sends exact server expectedGroup',async()=>{
+  const f=fixture();
+  f.rows.splice(0,f.rows.length,{id:'9',name:'Lê An',group:'tổ 1 ',deputyAccess:'missing'});
+  await f.context.window.loadDeputyPermissions();
+  assert.equal((f.host.innerHTML.match(/data-deputy-row=/g)||[]).length,4);
+  assert.match(f.host.innerHTML,/Lê An/);
+  f.click('data-deputy-settings','9');
+  const dialog=f.dialogs[0],form=dialog.form;
+  form.values={password:'new-password',confirmation:'new-password'};
+  form.onsubmit({preventDefault(){},target:form});await settle();
+  const mutation=f.calls.find(c=>c.action==='set-officer-password');
+  assert.equal(mutation.studentId,'9');
+  assert.equal(mutation.expectedGroup,'tổ 1 ');
+});
